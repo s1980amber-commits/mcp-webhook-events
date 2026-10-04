@@ -1,11 +1,13 @@
 name: publish to PyPI
 
-# Runs when a GitHub release is published. Uses PyPI trusted publishing:
-# no API token is stored anywhere. PyPI must list this repo and workflow
-# as a trusted publisher for the project "mcp-webhook-events".
+# Runs when a GitHub release is published, or when a version tag (v1.2.3) is pushed.
+# Uses PyPI trusted publishing: no API token is stored anywhere. PyPI must list this
+# repo and workflow as a trusted publisher for the project "mcp-webhook-events".
 on:
   release:
     types: [published]
+  push:
+    tags: ["v*"]
 
 jobs:
   test:
