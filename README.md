@@ -51,6 +51,18 @@ events.deliver_pending()   # sends now. Call it again on a timer to retry failur
 
 By default an event goes to every live subscription whose `arguments` match fields of the same name in the event data. Pass `matches=` to an `EventDefinition` for anything cleverer.
 
+### ChatGPT dots: `get_recent_events`
+
+As of 3 October 2026, a ChatGPT dot that subscribes to your event gets woken up when you deliver it, but the event's `data` never reaches the dot ([reported here](https://github.com/openai/codex/issues/49665)). Work chats on the web do see it. Until OpenAI fixes that, turn on the workaround:
+
+```python
+events.install(recent_events_tool=True)
+```
+
+This adds one read-only tool, `get_recent_events`. A dot that wakes up without the data calls it and gets the latest events from its subscriptions, newest first, with the full `data` and whether each was delivered. It takes `event_name`, `event_id`, `arguments` (the same values it subscribed with, matched with your event's `matches` rule) and `limit` (1 to 50, default 5). History is kept for 7 days.
+
+Each caller only sees events from their own subscriptions. That needs `principal=` on `McpEvents`: a function that returns a stable user ID from the request context. If your server has no logins and you leave it out, every caller looks the same, so the tool refuses to list everything and asks for an `event_id` or the `arguments` instead. A dot always knows what it subscribed to, so it still gets its data, but nobody can browse other people's watches.
+
 A full example is in [`examples/watch_server.py`](examples/watch_server.py).
 
 ## What it handles for you
@@ -91,14 +103,14 @@ These are the parts that are not obvious from the documentation, in case you are
 ```bash
 pip install -e ".[test]"
 python -m unittest discover -s tests -v
-python tests/mutation_check.py     # breaks the code 25 ways, and every one must be caught
+python tests/mutation_check.py     # breaks the code 36 ways, and every one must be caught
 ```
 
 The tests run a local receiver that plays ChatGPT. It checks every signature with the official Standard Webhooks verifier rather than this package's own code. `mutation_check.py` proves the tests catch real faults: unverified callbacks, wrong signatures, ignored filters, retrying a `410`, leaking to private addresses and so on.
 
 ## Status
 
-Version 0.1.0. MCP Events is still a [draft extension](https://github.com/modelcontextprotocol/experimental-ext-triggers-events), so details may change, and the official SDKs will probably add support at some point. Until they do, this is a small, tested way to use it today.
+Version 0.2.0 (adds `get_recent_events` for ChatGPT dots). MCP Events is still a [draft extension](https://github.com/modelcontextprotocol/experimental-ext-triggers-events), so details may change, and the official SDKs will probably add support at some point. Until they do, this is a small, tested way to use it today.
 
 Issues and pull requests are welcome.
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mcp-webhook-events"
-version = "0.1.0"
+version = "0.2.0"
 description = "MCP Events (webhook delivery) for servers built on the official Python MCP SDK. Works with ChatGPT."
 readme = "README.md"
 license = "MIT"

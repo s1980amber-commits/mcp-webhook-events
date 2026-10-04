@@ -356,6 +356,50 @@ class DeliveryTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM subscriptions").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM verified_callbacks").fetchone()[0], 0)
 
+    def test_recent_events_returns_full_data_newest_first(self):
+        self.ev.publish("thing.changed", {"thing_id": "a1", "text": "first"}, event_id="evt_1")
+        self.clock.t += 1
+        self.ev.publish("thing.changed", {"thing_id": "a1", "text": "second"}, event_id="evt_2")
+        self.ev.deliver_pending()
+        got = self.ev.recent_events("p")
+        self.assertEqual([e["eventId"] for e in got], ["evt_2", "evt_1"])
+        self.assertEqual(got[0]["data"], {"thing_id": "a1", "text": "second"})
+        self.assertEqual(got[0]["name"], "thing.changed")
+        self.assertEqual(got[0]["delivery"], "delivered")
+        self.assertEqual([e["eventId"] for e in self.ev.recent_events("p", limit=1)], ["evt_2"])
+        self.assertEqual([e["eventId"] for e in self.ev.recent_events("p", event_id="evt_1")], ["evt_1"])
+        self.assertEqual(self.ev.recent_events("p", name="nope"), [])
+
+    def test_recent_events_arguments_filter_uses_the_match_rule(self):
+        self.ev.publish("thing.changed", {"thing_id": "a1", "text": "for a1"}, event_id="evt_a")
+        self.clock.t += 1
+        self.ev.publish("thing.changed", {"thing_id": "b2", "text": "for b2"}, event_id="evt_b")
+        self.assertEqual([e["eventId"] for e in self.ev.recent_events("p")], ["evt_b", "evt_a"])
+        self.assertEqual([e["eventId"] for e in self.ev.recent_events("p", arguments={"thing_id": "a1"})],
+                         ["evt_a"])
+        self.assertEqual(self.ev.recent_events("p", arguments={"thing_id": "zz"}), [])
+
+    def test_recent_events_only_shows_the_callers_own(self):
+        self.ev.publish("thing.changed", {"thing_id": "a1", "text": "private"})
+        self.assertEqual(len(self.ev.recent_events("p")), 1)
+        self.assertEqual(self.ev.recent_events("someone-else"), [])
+
+    def test_recent_events_one_entry_per_event_and_no_cancelled(self):
+        self.ev.subscribe("p", sub_params(self.rx.url + "/third", thing="a1"))   # second sub, same event
+        self.assertEqual(self.ev.publish("thing.changed", {"thing_id": "a1", "text": "x"}, event_id="evt_x"), 2)
+        self.assertEqual([e["eventId"] for e in self.ev.recent_events("p")], ["evt_x"])
+        self.ev.unsubscribe("p", sub_params(self.rx.url, thing="a1"))
+        self.ev.unsubscribe("p", sub_params(self.rx.url + "/third", thing="a1"))
+        self.assertEqual(self.ev.recent_events("p"), [])
+
+    def test_recent_events_skip_cancelled_after_resubscribing(self):
+        self.rx.script = [500]
+        self.ev.publish("thing.changed", {"thing_id": "a1", "text": "never delivered"})
+        self.ev.deliver_pending()
+        self.ev.unsubscribe("p", sub_params(self.rx.url, thing="a1"))
+        self.ev.subscribe("p", sub_params(self.rx.url, thing="a1"))     # same subscription id again
+        self.assertEqual(self.ev.recent_events("p", arguments={"thing_id": "a1"}), [])
+
     def test_survives_restart(self):
         again = me.McpEvents(server=None, store=self.ev.store, definitions=[DEF],
                              http=me.SafeHttp(allow_insecure_for_tests=True), clock=self.clock)
@@ -380,7 +424,7 @@ class SdkWiringTests(unittest.TestCase):
 
         cls.ev = me.McpEvents(mcp, store=os.path.join(tempfile.mkdtemp(), "e.sqlite3"), definitions=[DEF],
                               http=me.SafeHttp(allow_insecure_for_tests=True))
-        cls.ev.install()
+        cls.ev.install(recent_events_tool=True)
         app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
@@ -403,7 +447,8 @@ class SdkWiringTests(unittest.TestCase):
                            "params": {**params, "_meta": meta}}).encode()
         req = urllib.request.Request(f"http://127.0.0.1:{self.port}/mcp", data=body, headers={
             "Content-Type": "application/json", "Accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method})
+            "MCP-Protocol-Version": "2026-07-28", "Mcp-Method": method,
+            **({"Mcp-Name": params["name"]} if method == "tools/call" else {})})
         try:
             with urllib.request.urlopen(req, timeout=15) as r:
                 return json.load(r)
@@ -431,6 +476,40 @@ class SdkWiringTests(unittest.TestCase):
             self.rx.challenge_mode = "echo"
         self.assertEqual(err["code"], -32015)   # the number ChatGPT expects, not our own constant
         self.assertEqual(err["data"]["reason"], "challenge_failed")
+
+    def test_recent_events_tool_over_http(self):
+        tools = {t["name"]: t for t in self.rpc("tools/list", {})["result"]["tools"]}
+        self.assertIn("noop", tools)
+        tool = tools["get_recent_events"]
+        self.assertTrue(tool["annotations"]["readOnlyHint"])
+        self.assertNotIn("ctx", tool["inputSchema"].get("properties", {}))
+        self.rpc("events/subscribe", sub_params(self.rx.url, thing="t9"))
+        self.ev.publish("thing.changed", {"thing_id": "t9", "text": "dot can read this"}, event_id="evt_t9")
+        self.ev.deliver_pending()
+        raw = self.rpc("tools/call", {"name": "get_recent_events", "arguments": {"event_id": "evt_t9"}})
+        self.assertIn("result", raw, raw)
+        res = raw["result"]
+        self.assertFalse(res.get("isError"))
+        events = json.loads(res["content"][0]["text"])["events"]
+        self.assertEqual(events[0]["data"], {"thing_id": "t9", "text": "dot can read this"})
+
+    def test_recent_events_tool_needs_a_filter_when_callers_look_the_same(self):
+        self.rpc("events/subscribe", sub_params(self.rx.url, thing="t8"))
+        self.ev.publish("thing.changed", {"thing_id": "t8", "text": "someone's watch"}, event_id="evt_t8")
+        res = self.rpc("tools/call", {"name": "get_recent_events", "arguments": {}})["result"]
+        self.assertTrue(res["isError"])                              # no browsing other people's watches
+        self.assertNotIn("someone's watch", json.dumps(res))
+        res = self.rpc("tools/call", {"name": "get_recent_events",
+                                      "arguments": {"arguments": {"thing_id": "t8"}}})["result"]
+        self.assertFalse(res.get("isError"))
+        self.assertEqual(json.loads(res["content"][0]["text"])["events"][0]["eventId"], "evt_t8")
+        self.ev.knows_callers = True                                 # a server that can tell callers apart
+        try:
+            res = self.rpc("tools/call", {"name": "get_recent_events", "arguments": {}})["result"]
+        finally:
+            self.ev.knows_callers = False
+        self.assertFalse(res.get("isError"))
+        self.assertIn("evt_t8", res["content"][0]["text"])
 
     def test_invalid_params_over_http(self):
         err = self.rpc("events/subscribe", {**sub_params(self.rx.url), "name": "nope"})["error"]

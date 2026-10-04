@@ -16,6 +16,8 @@ without forking the SDK:
         ),
     ])
     events.install()                # events/list, events/subscribe, events/unsubscribe + capability
+    # events.install(recent_events_tool=True) also adds a read-only get_recent_events tool,
+    # for clients that are woken by an event but don't see its data (ChatGPT dots, Oct 2026).
 
     # Later, from anywhere that shares the same store (a cron job, a webhook handler):
     events.publish("company.status_changed", {"company_number": "00445790", ...})
@@ -55,7 +57,7 @@ import jsonschema
 from standardwebhooks.webhooks import Webhook
 
 __all__ = ["EventDefinition", "McpEvents", "CallbackError", "CALLBACK_ENDPOINT_ERROR"]
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 CALLBACK_ENDPOINT_ERROR = -32015   # JSON-RPC code ChatGPT expects when callback verification fails
 INVALID_PARAMS = -32602
@@ -65,6 +67,7 @@ MIN_TTL_MS = 3600 * 1000
 VERIFY_CACHE_SECONDS = 24 * 3600
 ROTATION_WINDOW_SECONDS = 24 * 3600
 RETRY_DELAYS = (30, 120, 600, 1800, 3600, 7200)    # seconds between attempts; then give up
+RECENT_EVENTS_TOOL = "get_recent_events"
 
 
 class CallbackError(Exception):
@@ -196,6 +199,7 @@ class McpEvents:
         self.store = store
         self.definitions = {d.name: d for d in definitions}
         self.principal = principal or (lambda ctx: "anonymous")
+        self.knows_callers = principal is not None   # without it, every caller looks the same
         self.http = http or SafeHttp()
         self.default_ttl_ms = default_ttl_ms
         self.clock = clock
@@ -217,7 +221,10 @@ class McpEvents:
 
     # -- wiring into the official SDK --
 
-    def install(self) -> None:
+    def install(self, *, recent_events_tool: bool = False) -> None:
+        """Wire events/* into the server. recent_events_tool=True also adds a read-only
+        `get_recent_events` tool (see recent_events) for clients that get woken by an event
+        but can't see its data: ChatGPT dots do that as of 3 October 2026."""
         from mcp_types import RequestParams
         from pydantic import ConfigDict
 
@@ -229,6 +236,40 @@ class McpEvents:
         low.add_request_handler("events/subscribe", AnyParams, self._rpc(self.subscribe))
         low.add_request_handler("events/unsubscribe", AnyParams, self._rpc(self.unsubscribe))
         low.middleware.append(_AdvertiseEvents())
+        if recent_events_tool:
+            self._install_recent_events_tool()
+
+    def _install_recent_events_tool(self) -> None:
+        if not hasattr(self.server, "add_tool"):
+            raise TypeError("recent_events_tool needs the high-level MCPServer (it has add_tool)")
+        import anyio
+        from mcp.server.mcpserver import Context
+        from mcp.server.mcpserver.exceptions import ToolError
+        from mcp_types import ToolAnnotations
+
+        async def get_recent_events(ctx: Context, event_name: str | None = None, event_id: str | None = None,
+                                    arguments: dict | None = None, limit: int = 5) -> dict:
+            if not self.knows_callers and not (event_id or arguments):
+                # Callers can't be told apart, so never list everyone's events: ask which one.
+                raise ToolError("Say which event: pass event_id from the trigger, or arguments with the "
+                                "same values you subscribed with.")
+            principal = self.principal(ctx.request_context)
+            events = await anyio.to_thread.run_sync(lambda: self.recent_events(
+                principal, name=event_name, event_id=event_id, arguments=arguments, limit=limit))
+            return {"events": events}
+
+        # this module defers annotations (strings), and Context is imported locally, so hand the SDK real types
+        get_recent_events.__annotations__ = {"ctx": Context, "event_name": str | None, "event_id": str | None,
+                                             "arguments": dict | None, "limit": int, "return": dict}
+        self.server.add_tool(
+            get_recent_events, name=RECENT_EVENTS_TOOL, title="Get recent events",
+            description=("Returns the most recent events this server sent to you from your event "
+                         "subscriptions, newest first, with their full data. Call it when you were "
+                         "triggered by one of this server's events but can't see the event's data. "
+                         "Filters: event_name, event_id (from the trigger), arguments (the same values you "
+                         "subscribed with), limit (1 to 50, default 5)."),
+            annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True,
+                                        openWorldHint=False))
 
     def _rpc(self, fn):
         import anyio
@@ -435,6 +476,42 @@ class McpEvents:
             raise CallbackError("challenge_failed") from None
         if not isinstance(echoed, str) or not hmac.compare_digest(echoed, challenge):
             raise CallbackError("challenge_failed")
+
+    def recent_events(self, principal: str, *, name: str | None = None, event_id: str | None = None,
+                      arguments: dict | None = None, limit: int = 5) -> list[dict]:
+        """Events queued for `principal`'s live subscriptions, newest first, one entry per event ID,
+        each with its full data and how its delivery went. Only the caller's own subscriptions,
+        never cancelled ones; history is kept for 7 days (see purge). `arguments` keeps only events
+        a subscription with those arguments would receive (the definition's `matches` rule)."""
+        limit = max(1, min(int(limit), 50))
+        sql = ("SELECT o.event_id, o.body, o.status FROM outbox o JOIN subscriptions s ON s.id=o.subscription_id "
+               "WHERE s.principal=? AND o.status!='cancelled'")
+        args: list[Any] = [principal]
+        if name:
+            sql += " AND s.name=?"
+            args.append(name)
+        if event_id:
+            sql += " AND o.event_id=?"
+            args.append(event_id)
+        sql += " ORDER BY o.created_at DESC, o.rowid DESC"
+        with self._db() as db:
+            rows = db.execute(sql, args).fetchall()
+        out, seen = [], set()
+        for r in rows:
+            if r["event_id"] in seen:
+                continue
+            seen.add(r["event_id"])
+            body = json.loads(r["body"])
+            if arguments:
+                d = self.definitions.get(body["name"])
+                match = (d and d.matches) or (lambda a, data: all(data.get(k) == v for k, v in a.items()))
+                if not match(arguments, body["data"]):
+                    continue
+            out.append({"eventId": body["eventId"], "name": body["name"], "timestamp": body["timestamp"],
+                        "data": body["data"], "delivery": r["status"]})
+            if len(out) == limit:
+                break
+        return out
 
     def active_subscriptions(self, name: str | None = None) -> list[dict]:
         now = self.clock()
